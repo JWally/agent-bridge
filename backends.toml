@@ -9,9 +9,9 @@
 #   pay_per_token - Direct API spend; requires explicit opt-in (`allow_paid = true`)
 
 [settings]
-# Maximum delegation depth. 1 means the orchestrator can spawn workers,
-# but spawned workers cannot recursively spawn more workers.
-max_depth = 1
+# Maximum delegation depth. 2 allows top-level orchestrators and specialist sub-orchestrators
+# to delegate focused leaf tasks without runaway recursion.
+max_depth = 2
 default_timeout_seconds = 600
 
 [backends.codex-default]
@@ -69,6 +69,24 @@ enabled = true
 model = "gemini-4-neon-high"
 mode = "auto"
 best_for = "Complex architecture, thorough audits, and difficult debugging."
+
+[backends.agy-sonnet]
+harness = "agy"
+tier = "standard"
+billing = "subscription"
+enabled = true
+model = "claude-sonnet-5-5-medium"
+mode = "auto"
+best_for = "Crisp visual/art critique, TypeScript refactoring, and shader engineering via Claude Sonnet 5.5."
+
+[backends.agy-opus]
+harness = "agy"
+tier = "heavy"
+billing = "subscription"
+enabled = true
+model = "claude-opus-5-5-high"
+mode = "auto"
+best_for = "Deep visual/architectural direction, hard shader/rendering work, and senior critique via Claude Opus 5.5."
 
 # OpenCode profiles are pinned explicitly to DeepSeek models and marked pay_per_token
 # with require_explicit = true so they never silently fall back to expensive models
