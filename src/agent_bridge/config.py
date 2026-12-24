@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+VALID_HARNESSES = {"codex", "opencode", "agy", "shell"}
+VALID_TIERS = {"fast", "standard", "heavy"}
+TIER_ORDER = {"fast": 0, "standard": 1, "heavy": 2}
+
+
+@dataclass
+class BackendProfile:
+    name: str
+    harness: str
+    tier: str = "standard"
+    enabled: bool = True
+    model: str = ""
+    best_for: str = ""
+    sandbox: str = "workspace-write"
+    mode: str = "auto"
+    effort: str = ""
+    auto_approve: bool = True
+    extra_args: list[str] = field(default_factory=list)
+    command: list[str] = field(default_factory=list)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "harness": self.harness,
+            "tier": self.tier,
+            "enabled": self.enabled,
+            "model": self.model or "(harness default)",
+            "best_for": self.best_for,
+        }
+
+
+@dataclass
+class BridgeConfig:
+    config_path: Path
+    max_depth: int = 1
+    default_timeout_seconds: int = 600
+    backends: dict[str, BackendProfile] = field(default_factory=dict)
+
+    def get_backend(self, name: str) -> BackendProfile:
+        if name not in self.backends:
+            available = ", ".join(sorted(self.backends)) or "(none)"
+            raise KeyError(f"Unknown backend '{name}'. Available: {available}")
+        return self.backends[name]
+
+    def list_backends(
+        self,
+        *,
+        include_disabled: bool = False,
+        tier: str | None = None,
+        harness: str | None = None,
+    ) -> list[BackendProfile]:
+        result: list[BackendProfile] = []
+        for profile in self.backends.values():
+            if not include_disabled and not profile.enabled:
+                continue
+            if tier and profile.tier != tier:
+                continue
+            if harness and profile.harness != harness:
+                continue
+            result.append(profile)
+        result.sort(key=lambda p: (TIER_ORDER.get(p.tier, 99), p.harness, p.name))
+        return result
+
+
+def resolve_config_path(explicit_path: str | Path | None = None) -> Path:
+    candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path).expanduser())
+    env_path = os.environ.get("AGENT_BRIDGE_CONFIG")
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    # Repo root relative to this file (src/agent_bridge/config.py -> repo root)
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates.append(Path.cwd() / "backends.toml")
+    candidates.append(repo_root / "backends.toml")
+    candidates.append(Path.home() / ".config" / "agent-bridge" / "backends.toml")
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0] if candidates else repo_root / "backends.toml"
+
+
+def load_config(explicit_path: str | Path | None = None) -> BridgeConfig:
+    path = resolve_config_path(explicit_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Could not find backends.toml (checked {path}). "
+            "Set AGENT_BRIDGE_CONFIG or create backends.toml."
+        )
+
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    settings = raw.get("settings", {})
+    max_depth = int(settings.get("max_depth", 1))
+    default_timeout = int(settings.get("default_timeout_seconds", 600))
+
+    backends: dict[str, BackendProfile] = {}
+    for name, entry in raw.get("backends", {}).items():
+        harness = str(entry.get("harness", "")).strip().lower()
+        if harness not in VALID_HARNESSES:
+            raise ValueError(
+                f"Backend '{name}' has invalid harness '{harness}'. "
+                f"Expected one of: {sorted(VALID_HARNESSES)}"
+            )
+        tier = str(entry.get("tier", "standard")).strip().lower()
+        if tier not in VALID_TIERS:
+            raise ValueError(
+                f"Backend '{name}' has invalid tier '{tier}'. "
+                f"Expected one of: {sorted(VALID_TIERS)}"
+            )
+        backends[name] = BackendProfile(
+            name=name,
+            harness=harness,
+            tier=tier,
+            enabled=bool(entry.get("enabled", True)),
+            model=str(entry.get("model", "")),
+            best_for=str(entry.get("best_for", "")),
+            sandbox=str(entry.get("sandbox", "workspace-write")),
+            mode=str(entry.get("mode", "auto")),
+            effort=str(entry.get("effort", "")),
+            auto_approve=bool(entry.get("auto_approve", True)),
+            extra_args=[str(x) for x in entry.get("extra_args", [])],
+            command=[str(x) for x in entry.get("command", [])],
+        )
+
+    return BridgeConfig(
+        config_path=path,
+        max_depth=max_depth,
+        default_timeout_seconds=default_timeout,
+        backends=backends,
+    )
+
+
+def set_backend_enabled_in_file(
+    config_path: Path, backend_name: str, enabled: bool
+) -> bool:
+    """Update `enabled = true|false` for a backend section in backends.toml."""
+    text = config_path.read_text(encoding="utf-8")
+    header_re = re.compile(
+        rf"^(\[backends\.{re.escape(backend_name)}\]\s*)$", re.MULTILINE
+    )
+    match = header_re.search(text)
+    if not match:
+        raise KeyError(f"Section [backends.{backend_name}] not found in {config_path}")
+
+    section_start = match.end()
+    next_section = re.search(r"^\[", text[section_start:], re.MULTILINE)
+    section_end = section_start + next_section.start() if next_section else len(text)
+    section_body = text[section_start:section_end]
+
+    bool_str = "true" if enabled else "false"
+    enabled_re = re.compile(r"^(\s*enabled\s*=\s*)(true|false)(\s*)$", re.MULTILINE)
+    if enabled_re.search(section_body):
+        new_body = enabled_re.sub(rf"\g<1>{bool_str}\g<3>", section_body, count=1)
+    else:
+        new_body = f"\nenabled = {bool_str}" + section_body
+
+    updated = text[:section_start] + new_body + text[section_end:]
+    config_path.write_text(updated, encoding="utf-8")
+    return enabled

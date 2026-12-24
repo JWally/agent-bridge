@@ -1,0 +1,70 @@
+# Agent Bridge backend profiles.
+# Toggle `enabled = false` whenever a subscription hits quota or you want to restrict delegation.
+# Tiers:
+#   fast     - Quick edits, boilerplate, simple searches, test fixes
+#   standard - Normal feature implementation, refactors, debugging
+#   heavy    - Deep architecture, hard bugs, multi-file audits (use sparingly)
+
+[settings]
+# Maximum delegation depth. 1 means the orchestrator can spawn workers,
+# but spawned workers cannot recursively spawn more workers.
+max_depth = 1
+default_timeout_seconds = 600
+
+[backends.codex-default]
+harness = "codex"
+tier = "standard"
+enabled = true
+model = ""
+sandbox = "workspace-write"
+best_for = "General coding, refactoring, and test-driven implementation via Codex CLI default model."
+
+[backends.codex-fast]
+harness = "codex"
+tier = "fast"
+enabled = true
+model = ""
+sandbox = "workspace-write"
+extra_args = ["-c", "model_reasoning_effort=\"low\""]
+best_for = "Quick targeted edits, small scripts, and fast code review passes."
+
+[backends.codex-heavy]
+harness = "codex"
+tier = "heavy"
+enabled = true
+model = ""
+sandbox = "workspace-write"
+extra_args = ["-c", "model_reasoning_effort=\"high\""]
+best_for = "Hard debugging, complex algorithms, and deep multi-file refactors."
+
+[backends.opencode-default]
+harness = "opencode"
+tier = "standard"
+enabled = true
+model = ""
+auto_approve = true
+best_for = "General coding and multi-provider tasks via OpenCode's configured default model."
+
+[backends.agy-fast]
+harness = "agy"
+tier = "fast"
+enabled = true
+model = "gemini-4-hydrogen-medium"
+mode = "auto"
+best_for = "Fast lookups, small edits, documentation, and quick checks."
+
+[backends.agy-standard]
+harness = "agy"
+tier = "standard"
+enabled = true
+model = "gemini-4-neon-medium"
+mode = "auto"
+best_for = "Balanced feature work, code review, and cross-file implementation."
+
+[backends.agy-heavy]
+harness = "agy"
+tier = "heavy"
+enabled = true
+model = "gemini-4-neon-high"
+mode = "auto"
+best_for = "Complex architecture, thorough audits, and difficult debugging."

@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+from agent_bridge.config import set_backend_enabled_in_file
+from agent_bridge.runner import JobRunner
+from agent_bridge.worktree import get_worktree_diff, remove_worktree
+
+mcp = _MCPServer(
+    "agent-bridge",
+    instructions=(
+        "Symmetric orchestration bridge to delegate work to other local coding harnesses "
+        "(Antigravity, Codex, OpenCode). "
+        "IMPORTANT DELEGATION RULES: "
+        "1. Handle trivial, quick, or single-step questions directly yourself — do NOT spawn a worker for simple math, basic Q&A, or tiny one-line edits. "
+        "2. Only call spawn_worker when a task benefits from parallel execution, a different provider/model strength, or isolated worktree experimentation. "
+        "3. Call list_backends() first and pick the lightest tier sufficient for the task (fast < standard < heavy). Reserve 'heavy' tiers for genuinely hard debugging, architecture, or deep multi-file refactors. "
+        "4. Use use_worktree=True whenever running multiple workers concurrently in the same git repository so they do not overwrite each other's files."
+    ),
+)
+
+_runner = JobRunner()
+
+
+def _tail_file(path_str: str, max_chars: int = 4000) -> str:
+    if not path_str:
+        return ""
+    path = Path(path_str)
+    if not path.is_file():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if len(text) > max_chars:
+        return "... [truncated]\n" + text[-max_chars:]
+    return text
+
+
+@mcp.tool()
+def list_backends(
+    include_disabled: bool = False,
+    tier: str | None = None,
+    harness: str | None = None,
+) -> dict[str, Any]:
+    """List available worker backends configured in backends.toml.
+
+    Use this before delegating to see which harnesses, models, and tiers
+    (fast, standard, heavy) are currently enabled.
+    """
+    config = _runner.get_config()
+    profiles = config.list_backends(
+        include_disabled=include_disabled,
+        tier=tier,
+        harness=harness,
+    )
+    return {
+        "config_path": str(config.config_path),
+        "current_depth": _runner.current_depth(),
+        "max_depth": config.max_depth,
+        "backends": [p.to_public_dict() for p in profiles],
+    }
+
+
+@mcp.tool()
+def spawn_worker(
+    backend: str,
+    prompt: str,
+    cwd: str,
+    use_worktree: bool = False,
+    wait: bool = False,
+    timeout_seconds: int = 600,
+) -> dict[str, Any]:
+    """Delegate a focused task to another local agent harness/model.
+
+    Do NOT use this for trivial tasks you can answer directly.
+    Choose the lightest tier ('fast' < 'standard' < 'heavy') that fits the task.
+    Set use_worktree=True when running parallel workers on the same git repo.
+    Set wait=True to block until the worker finishes, or wait=False to fan out
+    multiple workers and then call wait_for_jobs([...]).
+    """
+    job = _runner.spawn(
+        backend=backend,
+        prompt=prompt,
+        cwd=cwd,
+        use_worktree=use_worktree,
+        wait=wait,
+        timeout_seconds=timeout_seconds,
+    )
+    return job.to_dict()
+
+
+@mcp.tool()
+def get_job(job_id: str, include_logs: bool = False) -> dict[str, Any]:
+    """Inspect a delegated job's current status, summary, session_id, and optional log tails."""
+    job = _runner.store.get_job(job_id)
+    if job is None:
+        return {"error": f"Job '{job_id}' not found"}
+    data = job.to_dict()
+    if include_logs:
+        data["stdout_tail"] = _tail_file(job.stdout_log)
+        data["stderr_tail"] = _tail_file(job.stderr_log)
+    return data
+
+
+@mcp.tool()
+def wait_for_jobs(job_ids: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
+    """Block until all specified job_ids finish (completed, failed, or timed_out) or timeout expires."""
+    results = _runner.wait_for_jobs(job_ids, timeout_seconds=timeout_seconds)
+    return {
+        "jobs": {
+            jid: (rec.to_dict() if rec is not None else {"error": "not found"})
+            for jid, rec in results.items()
+        }
+    }
+
+
+@mcp.tool()
+def list_jobs(status: str | None = None, limit: int = 20) -> dict[str, Any]:
+    """List recent jobs from the shared SQLite state store (persists across orchestrator switches)."""
+    jobs = _runner.store.list_jobs(status=status, limit=limit)
+    return {
+        "count": len(jobs),
+        "jobs": [
+            {
+                "job_id": j.job_id,
+                "backend": j.backend,
+                "harness": j.harness,
+                "tier": j.tier,
+                "status": j.status,
+                "cwd": j.cwd,
+                "branch": j.branch,
+                "session_id": j.session_id,
+                "turns": j.turns,
+                "updated_at": j.updated_at,
+                "summary_preview": (j.summary[:240] + "...") if len(j.summary) > 240 else j.summary,
+            }
+            for j in jobs
+        ],
+    }
+
+
+@mcp.tool()
+def resume_worker(
+    job_id: str,
+    prompt: str,
+    wait: bool = False,
+    timeout_seconds: int = 600,
+) -> dict[str, Any]:
+    """Send a follow-up instruction or answer a blocker on an existing worker's session."""
+    job = _runner.resume(
+        job_id=job_id,
+        prompt=prompt,
+        wait=wait,
+        timeout_seconds=timeout_seconds,
+    )
+    return job.to_dict()
+
+
+@mcp.tool()
+def get_job_diff(job_id: str) -> dict[str, Any]:
+    """Inspect git status, recent commits, and git diff for a job's working directory or worktree."""
+    job = _runner.store.get_job(job_id)
+    if job is None:
+        return {"error": f"Job '{job_id}' not found"}
+    target = Path(job.worktree_path or job.cwd)
+    info = get_worktree_diff(target)
+    info["job_id"] = job.job_id
+    info["branch"] = job.branch
+    info["cwd"] = str(target)
+    return info
+
+
+@mcp.tool()
+def cleanup_worktree(job_id: str, delete_branch: bool = False) -> dict[str, Any]:
+    """Remove a job's isolated git worktree after you have reviewed/merged its branch."""
+    job = _runner.store.get_job(job_id)
+    if job is None:
+        return {"error": f"Job '{job_id}' not found"}
+    if not job.worktree_path or not job.repo_root:
+        return {"error": f"Job '{job_id}' does not have an isolated worktree."}
+    message = remove_worktree(
+        repo_root=Path(job.repo_root),
+        worktree_path=Path(job.worktree_path),
+        branch=job.branch,
+        delete_branch=delete_branch,
+    )
+    return {"job_id": job_id, "result": message}
+
+
+@mcp.tool()
+def set_backend_enabled(backend: str, enabled: bool) -> dict[str, Any]:
+    """Enable or disable a backend profile in backends.toml (e.g. when a subscription hits quota)."""
+    config = _runner.get_config()
+    config.get_backend(backend)  # validate exists
+    set_backend_enabled_in_file(config.config_path, backend, enabled)
+    return {
+        "backend": backend,
+        "enabled": enabled,
+        "config_path": str(config.config_path),
+    }
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
