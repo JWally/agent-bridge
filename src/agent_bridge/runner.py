@@ -9,6 +9,7 @@ from pathlib import Path
 
 from agent_bridge.adapters import build_command, parse_output
 from agent_bridge.config import BackendProfile, BridgeConfig, load_config
+from agent_bridge.health import HealthRegistry, classify_failure
 from agent_bridge.store import JobRecord, JobStore
 from agent_bridge.worktree import create_worktree, find_repo_root
 
@@ -20,14 +21,24 @@ class RecursionLimitError(RuntimeError):
     """Raised when a spawned worker tries to delegate past max_depth."""
 
 
+class PaidBackendBlockedError(RuntimeError):
+    """Raised when a pay-per-token / require_explicit backend is called without allow_paid=True."""
+
+
+class BackendCooldownError(RuntimeError):
+    """Raised when a backend's circuit breaker is open (cooling down after quota/auth/repeated errors)."""
+
+
 class JobRunner:
     def __init__(
         self,
         store: JobStore | None = None,
         config_path: str | Path | None = None,
+        health: HealthRegistry | None = None,
     ) -> None:
         self.store = store or JobStore()
         self.config_path = Path(config_path) if config_path else None
+        self.health = health or HealthRegistry(self.store.db_path)
         self._lock = threading.Lock()
         self._events: dict[str, threading.Event] = {}
 
@@ -59,6 +70,8 @@ class JobRunner:
         use_worktree: bool = False,
         wait: bool = False,
         timeout_seconds: int | None = None,
+        allow_paid: bool = False,
+        ignore_cooldown: bool = False,
     ) -> JobRecord:
         config = self.get_config()
         self._check_depth(config)
@@ -68,6 +81,19 @@ class JobRunner:
             raise RuntimeError(
                 f"Backend '{backend}' is currently disabled in {config.config_path}. "
                 "Pick another backend from list_backends() or re-enable it."
+            )
+        if (profile.require_explicit or profile.billing == "pay_per_token") and not allow_paid:
+            raise PaidBackendBlockedError(
+                f"Backend '{backend}' ({profile.billing}, model={profile.model or 'default'}) "
+                "requires explicit opt-in. Prefer subscription backends first; only pass "
+                "allow_paid=True if the user explicitly requested it or subscription quotas are exhausted."
+            )
+        if not ignore_cooldown and self.health.is_open(backend):
+            st = self.health.get(backend).to_public_dict()
+            raise BackendCooldownError(
+                f"Backend '{backend}' is cooling down for {st['cooldown_remaining_seconds']}s "
+                f"(until {st['open_until']}) due to: {st['last_error']}. "
+                "Pick another backend, or call reset_backend_health() / pass ignore_cooldown=True to probe now."
             )
 
         target_cwd = Path(cwd).expanduser().resolve()
@@ -271,9 +297,20 @@ class JobRunner:
 
             status = "completed" if proc.returncode == 0 else "failed"
             error_msg = ""
-            if proc.returncode != 0:
+            if proc.returncode == 0:
+                self.health.record_success(profile.name)
+            else:
                 stderr_tail = proc.stderr.strip()[-1000:]
                 error_msg = stderr_tail or f"Process exited with code {proc.returncode}"
+                severity, reason = classify_failure(
+                    proc.stderr, proc.stdout, proc.returncode
+                )
+                if severity in ("hard", "soft"):
+                    self.health.record_failure(
+                        profile.name,
+                        f"{reason}: {error_msg[:240]}",
+                        hard=(severity == "hard"),
+                    )
 
             self.store.update_job(
                 job_id,

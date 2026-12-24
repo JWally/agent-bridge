@@ -56,8 +56,10 @@ Add to your `opencode.json` (global `~/.config/opencode/opencode.json` or projec
 ```
 
 ## MCP Tools Exposed
-- `list_backends(include_disabled, tier, harness)` — inspect available backends and tiers
-- `spawn_worker(backend, prompt, cwd, use_worktree, wait, timeout_seconds)` — launch a worker
+- `list_backends(include_disabled, tier, harness, include_usage)` — inspect available backends, tiers, billing modes, and circuit-breaker health
+- `get_usage(refresh)` — live Antigravity quota (`agy usage --json`), latest Codex `rate_limits` from `~/.codex/sessions/`, pay-per-token backend status, and circuit breakers
+- `reset_backend_health(backend)` — clear a backend's circuit-breaker cooldown immediately
+- `spawn_worker(backend, prompt, cwd, use_worktree, wait, timeout_seconds, allow_paid, ignore_cooldown)` — launch a worker (blocks `pay_per_token` unless `allow_paid=True`)
 - `wait_for_jobs(job_ids, timeout_seconds)` — wait for parallel workers to finish
 - `get_job(job_id, include_logs)` — inspect status, summary, `session_id`, and log tails
 - `list_jobs(status, limit)` — view jobs across orchestrator sessions

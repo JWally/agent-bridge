@@ -13,8 +13,15 @@ from agent_bridge.config import (
     load_config,
     set_backend_enabled_in_file,
 )
-from agent_bridge.runner import JobRunner, RecursionLimitError
+from agent_bridge.health import HealthRegistry, classify_failure
+from agent_bridge.runner import (
+    BackendCooldownError,
+    JobRunner,
+    PaidBackendBlockedError,
+    RecursionLimitError,
+)
 from agent_bridge.store import JobStore
+from agent_bridge.usage import get_codex_usage
 from agent_bridge.worktree import create_worktree, get_worktree_diff, remove_worktree
 
 
@@ -47,6 +54,24 @@ tier = "heavy"
 enabled = false
 best_for = "Disabled backend"
 command = ["{py}", "-c", "print('nope')"]
+
+[backends.mock-paid]
+harness = "shell"
+tier = "fast"
+billing = "pay_per_token"
+require_explicit = true
+enabled = true
+model = "deepseek/deepseek-flash"
+best_for = "Paid backend"
+command = ["{py}", "-c", {json.dumps(script)}, "{{prompt}}", "{{session_id}}"]
+
+[backends.mock-quota-fail]
+harness = "shell"
+tier = "standard"
+billing = "subscription"
+enabled = true
+best_for = "Simulates quota error"
+command = ["{py}", "-c", "import sys; sys.stderr.write('insufficient_quota: credit balance is too low\\n'); sys.exit(1)"]
 """,
         encoding="utf-8",
     )
@@ -57,8 +82,10 @@ def test_config_load_filter_and_toggle(tmp_path: Path) -> None:
     cfg_path = _write_test_config(tmp_path)
     cfg = load_config(cfg_path)
     assert cfg.max_depth == 1
-    assert [b.name for b in cfg.list_backends()] == ["mock-fast"]
-    assert len(cfg.list_backends(include_disabled=True)) == 2
+    assert "mock-fast" in [b.name for b in cfg.list_backends()]
+    assert "mock-disabled" not in [b.name for b in cfg.list_backends()]
+    assert cfg.get_backend("mock-paid").billing == "pay_per_token"
+    assert cfg.get_backend("mock-paid").require_explicit is True
 
     set_backend_enabled_in_file(cfg_path, "mock-disabled", True)
     cfg2 = load_config(cfg_path)
@@ -191,3 +218,96 @@ def test_git_worktree_lifecycle(tmp_path: Path) -> None:
     msg = remove_worktree(wt.repo_root, wt.worktree_path, wt.branch, delete_branch=True)
     assert "Removed worktree" in msg
     assert not wt.worktree_path.exists()
+
+
+def test_failure_classification_and_circuit_breaker(tmp_path: Path) -> None:
+    assert classify_failure("insufficient_quota", "", 1)[0] == "hard"
+    assert classify_failure("RESOURCE_EXHAUSTED", "", 1)[0] == "hard"
+    assert classify_failure("status 401: invalid api key", "", 1)[0] == "hard"
+    assert classify_failure("RESOURCE_EXHAUSTED: TPM quota exceeded", "", 1)[0] == "soft"
+    assert classify_failure("status 429: rate limit exceeded", "", 1)[0] == "soft"
+    assert classify_failure("AssertionError: expected 2 got 3", "", 1)[0] == "none"
+
+    reg = HealthRegistry(tmp_path / "state.db")
+    # Soft failures need 3 in a row to trip
+    tripped, _ = reg.record_failure("b1", "429 rate limit", hard=False, now=1000.0)
+    assert not tripped and not reg.is_open("b1", now=1001.0)
+    tripped, _ = reg.record_failure("b1", "429 rate limit", hard=False, now=1002.0)
+    assert not tripped
+    tripped, st = reg.record_failure("b1", "429 rate limit", hard=False, now=1003.0)
+    assert tripped and st.trips == 1 and reg.is_open("b1", now=1010.0)
+    assert not reg.is_open("b1", now=1070.0)  # 60s first cooldown expired
+
+    # Hard failure trips immediately and persists across HealthRegistry instances
+    tripped, st2 = reg.record_failure("b2", "quota exhausted", hard=True, now=2000.0)
+    assert tripped and st2.trips == 1
+    reg2 = HealthRegistry(tmp_path / "state.db")
+    assert reg2.is_open("b2", now=2010.0)
+    reg2.record_success("b2")
+    assert not reg2.is_open("b2", now=2010.0)
+
+
+def test_paid_guardrail_and_cooldown_enforcement(tmp_path: Path) -> None:
+    cfg_path = _write_test_config(tmp_path)
+    store = JobStore(tmp_path / "state.db")
+    runner = JobRunner(store=store, config_path=cfg_path)
+
+    # Pay-per-token backend blocked by default
+    with pytest.raises(PaidBackendBlockedError):
+        runner.spawn(backend="mock-paid", prompt="hi", cwd=str(tmp_path), wait=True)
+
+    # Succeeds with explicit allow_paid=True
+    paid_job = runner.spawn(
+        backend="mock-paid", prompt="hi", cwd=str(tmp_path), wait=True, allow_paid=True
+    )
+    assert paid_job.status == "completed"
+
+    # Hard quota failure opens circuit breaker for subsequent spawns
+    failed_job = runner.spawn(
+        backend="mock-quota-fail", prompt="try", cwd=str(tmp_path), wait=True
+    )
+    assert failed_job.status == "failed"
+    assert runner.health.is_open("mock-quota-fail")
+
+    with pytest.raises(BackendCooldownError):
+        runner.spawn(backend="mock-quota-fail", prompt="retry", cwd=str(tmp_path))
+
+    # Reset clears cooldown
+    runner.health.reset("mock-quota-fail")
+    assert not runner.health.is_open("mock-quota-fail")
+
+
+def test_codex_usage_parsing(tmp_path: Path) -> None:
+    sess_dir = tmp_path / "sessions" / "2026" / "12" / "24"
+    sess_dir.mkdir(parents=True)
+    rollout = sess_dir / "rollout-test.jsonl"
+    rollout.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-12-24T11:28:07Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "prolite",
+                        "primary": {
+                            "used_percent": 35.0,
+                            "window_minutes": 10080,
+                            "resets_at": 1798323333,
+                        },
+                        "secondary": None,
+                        "credits": {"has_credits": True, "unlimited": False, "balance": "100.0"},
+                    },
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    usage = get_codex_usage(codex_home=tmp_path)
+    assert usage["available"] is True
+    assert usage["plan_type"] == "prolite"
+    assert usage["windows"][0]["window"] == "weekly"
+    assert usage["windows"][0]["remaining_pct"] == 65.0
+

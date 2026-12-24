@@ -4,6 +4,9 @@
 #   fast     - Quick edits, boilerplate, simple searches, test fixes
 #   standard - Normal feature implementation, refactors, debugging
 #   heavy    - Deep architecture, hard bugs, multi-file audits (use sparingly)
+# Billing:
+#   subscription  - Included in flat-rate plan (preferred first)
+#   pay_per_token - Direct API spend; requires explicit opt-in (`allow_paid = true`)
 
 [settings]
 # Maximum delegation depth. 1 means the orchestrator can spawn workers,
@@ -14,6 +17,7 @@ default_timeout_seconds = 600
 [backends.codex-default]
 harness = "codex"
 tier = "standard"
+billing = "subscription"
 enabled = true
 model = ""
 sandbox = "workspace-write"
@@ -22,6 +26,7 @@ best_for = "General coding, refactoring, and test-driven implementation via Code
 [backends.codex-fast]
 harness = "codex"
 tier = "fast"
+billing = "subscription"
 enabled = true
 model = ""
 sandbox = "workspace-write"
@@ -31,23 +36,17 @@ best_for = "Quick targeted edits, small scripts, and fast code review passes."
 [backends.codex-heavy]
 harness = "codex"
 tier = "heavy"
+billing = "subscription"
 enabled = true
 model = ""
 sandbox = "workspace-write"
 extra_args = ["-c", "model_reasoning_effort=\"high\""]
 best_for = "Hard debugging, complex algorithms, and deep multi-file refactors."
 
-[backends.opencode-default]
-harness = "opencode"
-tier = "standard"
-enabled = true
-model = ""
-auto_approve = true
-best_for = "General coding and multi-provider tasks via OpenCode's configured default model."
-
 [backends.agy-fast]
 harness = "agy"
 tier = "fast"
+billing = "subscription"
 enabled = true
 model = "gemini-4-hydrogen-medium"
 mode = "auto"
@@ -56,6 +55,7 @@ best_for = "Fast lookups, small edits, documentation, and quick checks."
 [backends.agy-standard]
 harness = "agy"
 tier = "standard"
+billing = "subscription"
 enabled = true
 model = "gemini-4-neon-medium"
 mode = "auto"
@@ -64,7 +64,31 @@ best_for = "Balanced feature work, code review, and cross-file implementation."
 [backends.agy-heavy]
 harness = "agy"
 tier = "heavy"
+billing = "subscription"
 enabled = true
 model = "gemini-4-neon-high"
 mode = "auto"
 best_for = "Complex architecture, thorough audits, and difficult debugging."
+
+# OpenCode profiles are pinned explicitly to DeepSeek models and marked pay_per_token
+# with require_explicit = true so they never silently fall back to expensive models
+# or spend real money while subscription quota is available.
+[backends.opencode-deepseek-fast]
+harness = "opencode"
+tier = "fast"
+billing = "pay_per_token"
+require_explicit = true
+enabled = true
+model = "deepseek/deepseek-flash"
+auto_approve = true
+best_for = "Pay-per-token DeepSeek Flash via OpenCode. Only use when explicitly requested or subscription quotas are exhausted."
+
+[backends.opencode-deepseek-pro]
+harness = "opencode"
+tier = "standard"
+billing = "pay_per_token"
+require_explicit = true
+enabled = true
+model = "deepseek/deepseek-v4-pro"
+auto_approve = true
+best_for = "Pay-per-token DeepSeek Pro via OpenCode. Only use when explicitly requested or subscription quotas are exhausted."

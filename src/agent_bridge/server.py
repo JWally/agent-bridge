@@ -10,6 +10,7 @@ except ImportError:
 
 from agent_bridge.config import set_backend_enabled_in_file
 from agent_bridge.runner import JobRunner
+from agent_bridge.usage import get_all_usage
 from agent_bridge.worktree import get_worktree_diff, remove_worktree
 
 mcp = _MCPServer(
@@ -20,8 +21,10 @@ mcp = _MCPServer(
         "IMPORTANT DELEGATION RULES: "
         "1. Handle trivial, quick, or single-step questions directly yourself — do NOT spawn a worker for simple math, basic Q&A, or tiny one-line edits. "
         "2. Only call spawn_worker when a task benefits from parallel execution, a different provider/model strength, or isolated worktree experimentation. "
-        "3. Call list_backends() first and pick the lightest tier sufficient for the task (fast < standard < heavy). Reserve 'heavy' tiers for genuinely hard debugging, architecture, or deep multi-file refactors. "
-        "4. Use use_worktree=True whenever running multiple workers concurrently in the same git repository so they do not overwrite each other's files."
+        "3. Call list_backends() or get_usage() first and pick the lightest tier sufficient for the task (fast < standard < heavy). Reserve 'heavy' tiers for genuinely hard debugging, architecture, or deep multi-file refactors. "
+        "4. ALWAYS prefer 'subscription' backends (agy, codex) over 'pay_per_token' backends (opencode/deepseek). NEVER pass allow_paid=True unless the user explicitly asked for a paid provider or subscription quotas are exhausted. "
+        "5. If a backend is 'cooling_down' (circuit breaker open after quota/rate-limit/auth failure), skip it and pick another healthy backend. "
+        "6. Use use_worktree=True whenever running multiple workers concurrently in the same git repository so they do not overwrite each other's files."
     ),
 )
 
@@ -45,11 +48,13 @@ def list_backends(
     include_disabled: bool = False,
     tier: str | None = None,
     harness: str | None = None,
+    include_usage: bool = False,
 ) -> dict[str, Any]:
-    """List available worker backends configured in backends.toml.
+    """List available worker backends configured in backends.toml with live circuit-breaker health.
 
-    Use this before delegating to see which harnesses, models, and tiers
-    (fast, standard, heavy) are currently enabled.
+    Use this before delegating to see which harnesses, models, tiers (fast, standard, heavy),
+    and billing modes (subscription vs pay_per_token) are currently available.
+    Set include_usage=True to also attach live Antigravity and Codex quota remaining.
     """
     config = _runner.get_config()
     profiles = config.list_backends(
@@ -57,12 +62,48 @@ def list_backends(
         tier=tier,
         harness=harness,
     )
-    return {
+    health_map = _runner.health.snapshot()
+    backends_out = []
+    for p in profiles:
+        entry = p.to_public_dict()
+        entry["health"] = health_map.get(
+            p.name, {"backend": p.name, "status": "healthy", "cooldown_remaining_seconds": 0}
+        )
+        backends_out.append(entry)
+
+    result: dict[str, Any] = {
         "config_path": str(config.config_path),
         "current_depth": _runner.current_depth(),
         "max_depth": config.max_depth,
-        "backends": [p.to_public_dict() for p in profiles],
+        "backends": backends_out,
     }
+    if include_usage:
+        result["usage"] = get_all_usage(config, use_cache=True)
+    return result
+
+
+@mcp.tool()
+def get_usage(refresh: bool = False) -> dict[str, Any]:
+    """Check remaining subscription quotas for Antigravity and Codex, plus pay-per-token backend status and circuit-breaker health.
+
+    - Antigravity: live 5-hour and weekly remaining % from `agy usage --json` (zero tokens spent).
+    - Codex: latest 5-hour/weekly `rate_limits` and credit balance from `~/.codex/sessions/`.
+    - OpenCode / pay-per-token: pinned models and explicit-opt-in guardrail status.
+    - Circuit breaker: any backends currently cooling down after quota/auth/repeated errors.
+    """
+    config = _runner.get_config()
+    usage = get_all_usage(config, use_cache=not refresh)
+    usage["circuit_breakers"] = _runner.health.snapshot()
+    return usage
+
+
+@mcp.tool()
+def reset_backend_health(backend: str) -> dict[str, Any]:
+    """Clear a backend's circuit-breaker cooldown immediately (e.g. after quota refreshes or credentials are fixed)."""
+    config = _runner.get_config()
+    config.get_backend(backend)  # validate exists
+    _runner.health.reset(backend)
+    return {"backend": backend, "status": "healthy"}
 
 
 @mcp.tool()
@@ -73,11 +114,15 @@ def spawn_worker(
     use_worktree: bool = False,
     wait: bool = False,
     timeout_seconds: int = 600,
+    allow_paid: bool = False,
+    ignore_cooldown: bool = False,
 ) -> dict[str, Any]:
     """Delegate a focused task to another local agent harness/model.
 
     Do NOT use this for trivial tasks you can answer directly.
     Choose the lightest tier ('fast' < 'standard' < 'heavy') that fits the task.
+    Prefer 'subscription' backends; only set allow_paid=True for 'pay_per_token'
+    backends when the user explicitly asked for it or subscription quotas are exhausted.
     Set use_worktree=True when running parallel workers on the same git repo.
     Set wait=True to block until the worker finishes, or wait=False to fan out
     multiple workers and then call wait_for_jobs([...]).
@@ -89,6 +134,8 @@ def spawn_worker(
         use_worktree=use_worktree,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        allow_paid=allow_paid,
+        ignore_cooldown=ignore_cooldown,
     )
     return job.to_dict()
 

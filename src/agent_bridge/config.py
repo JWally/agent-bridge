@@ -9,6 +9,7 @@ from typing import Any
 
 VALID_HARNESSES = {"codex", "opencode", "agy", "shell"}
 VALID_TIERS = {"fast", "standard", "heavy"}
+VALID_BILLING = {"subscription", "pay_per_token"}
 TIER_ORDER = {"fast": 0, "standard": 1, "heavy": 2}
 
 
@@ -18,6 +19,8 @@ class BackendProfile:
     harness: str
     tier: str = "standard"
     enabled: bool = True
+    billing: str = "subscription"
+    require_explicit: bool = False
     model: str = ""
     best_for: str = ""
     sandbox: str = "workspace-write"
@@ -33,6 +36,8 @@ class BackendProfile:
             "harness": self.harness,
             "tier": self.tier,
             "enabled": self.enabled,
+            "billing": self.billing,
+            "require_explicit": self.require_explicit,
             "model": self.model or "(harness default)",
             "best_for": self.best_for,
         }
@@ -117,11 +122,22 @@ def load_config(explicit_path: str | Path | None = None) -> BridgeConfig:
                 f"Backend '{name}' has invalid tier '{tier}'. "
                 f"Expected one of: {sorted(VALID_TIERS)}"
             )
+        billing = str(entry.get("billing", "subscription")).strip().lower()
+        if billing not in VALID_BILLING:
+            raise ValueError(
+                f"Backend '{name}' has invalid billing '{billing}'. "
+                f"Expected one of: {sorted(VALID_BILLING)}"
+            )
+        require_explicit = bool(
+            entry.get("require_explicit", billing == "pay_per_token")
+        )
         backends[name] = BackendProfile(
             name=name,
             harness=harness,
             tier=tier,
             enabled=bool(entry.get("enabled", True)),
+            billing=billing,
+            require_explicit=require_explicit,
             model=str(entry.get("model", "")),
             best_for=str(entry.get("best_for", "")),
             sandbox=str(entry.get("sandbox", "workspace-write")),
