@@ -128,7 +128,8 @@ def test_adapter_command_construction(tmp_path: Path) -> None:
         name="agy-s", harness="agy", model="gemini-4-neon-medium", mode="auto"
     )
     agy_spec = build_command(agy_prof, "review", tmp_path, session_id="conv-7")
-    assert agy_spec.argv[:4] == ["agy", "--print", "--output-format", "json"]
+    assert agy_spec.argv[:3] == ["agy", "--output-format", "json"]
+    assert agy_spec.argv[-2:] == ["--print", "review"]
     assert "--conversation" in agy_spec.argv and "conv-7" in agy_spec.argv
     assert "--model" in agy_spec.argv and "gemini-4-neon-medium" in agy_spec.argv
 

@@ -67,7 +67,7 @@ def build_command(
         return CommandSpec(argv=argv, cwd=cwd)
 
     if harness == "agy":
-        argv = ["agy", "--print", "--output-format", "json"]
+        argv = ["agy", "--output-format", "json"]
         if session_id:
             argv.extend(["--conversation", session_id])
         if profile.model:
@@ -77,7 +77,7 @@ def build_command(
         if profile.mode:
             argv.extend(["--mode", profile.mode])
         argv.extend(profile.extra_args)
-        argv.append(prompt)
+        argv.extend(["--print", prompt])
         return CommandSpec(argv=argv, cwd=cwd)
 
     if harness == "shell":
