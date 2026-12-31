@@ -3,17 +3,19 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-# Cooling-off ladder inspired by ARTEX llmpool/health.go:
+# Escalating cooldown ladder for repeated circuit-breaker trips:
 # 1st trip: 1 min, 2nd trip: 5 min, 3rd+ trip: 30 min.
 BACKOFF_SECONDS = (60, 300, 1800)
 DEFAULT_SOFT_TRIP_AFTER = 3
 
-# Patterns adapted from ARTEX's IsQuotaExhaustedMessage + hard auth/billing checks.
+# Failure classifiers separating temporary RPM/TPM throttling from hard quota/auth errors.
 _TRANSIENT_RATE_LIMIT_RE = re.compile(
     r"(rate[\s_-]*limit|too many requests|requests per (minute|second)|"
     r"tokens per minute|tpm quota|rpm quota|model_cooldown|cooling down|"
@@ -98,7 +100,7 @@ class HealthState:
         now_ts = time.time() if now is None else now
         is_open = self.is_open(now_ts)
         open_until_iso = (
-            datetime.fromtimestamp(self.open_until, tz=timezone.utc).isoformat(
+            datetime.fromtimestamp(self.open_until, tz=UTC).isoformat(
                 timespec="seconds"
             )
             if self.open_until > 0
@@ -131,15 +133,20 @@ class HealthRegistry:
         self.backoff_seconds = backoff_seconds
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS backend_health (
@@ -154,7 +161,7 @@ class HealthRegistry:
             )
 
     def get(self, backend: str) -> HealthState:
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute(
                 "SELECT * FROM backend_health WHERE backend = ?", (backend,)
             ).fetchone()
@@ -166,7 +173,7 @@ class HealthRegistry:
         return self.get(backend).is_open(now=now)
 
     def record_success(self, backend: str) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute("DELETE FROM backend_health WHERE backend = ?", (backend,))
 
     def reset(self, backend: str) -> None:
@@ -181,7 +188,7 @@ class HealthRegistry:
         now: float | None = None,
     ) -> tuple[bool, HealthState]:
         now_ts = time.time() if now is None else now
-        now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(
+        now_iso = datetime.fromtimestamp(now_ts, tz=UTC).isoformat(
             timespec="seconds"
         )
         st = self.get(backend)
@@ -197,7 +204,7 @@ class HealthRegistry:
             st.fails = 0
             tripped = True
 
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT INTO backend_health (backend, fails, trips, open_until, last_error, last_at)
@@ -214,7 +221,7 @@ class HealthRegistry:
         return tripped, st
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute("SELECT * FROM backend_health").fetchall()
         now_ts = time.time()
         return {

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import argparse
+import json
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +12,7 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
+from agent_bridge import __version__
 from agent_bridge.config import set_backend_enabled_in_file
 from agent_bridge.runner import JobRunner
 from agent_bridge.usage import get_all_usage
@@ -196,6 +201,7 @@ def resume_worker(
     prompt: str,
     wait: bool = False,
     timeout_seconds: int = 600,
+    ignore_cooldown: bool = False,
 ) -> dict[str, Any]:
     """Send a follow-up instruction or answer a blocker on an existing worker's session."""
     job = _runner.resume(
@@ -203,6 +209,7 @@ def resume_worker(
         prompt=prompt,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        ignore_cooldown=ignore_cooldown,
     )
     return job.to_dict()
 
@@ -251,7 +258,58 @@ def set_backend_enabled(backend: str, enabled: bool) -> dict[str, Any]:
     }
 
 
-def main() -> None:
+def _run_check(config_path: str | None = None) -> int:
+    runner = JobRunner(config_path=config_path) if config_path else _runner
+    config = runner.get_config()
+    harness_bins = {
+        h: shutil.which(h)
+        for h in sorted({b.harness for b in config.backends.values() if b.harness != "shell"})
+    }
+    payload = {
+        "version": __version__,
+        "config_path": str(config.config_path),
+        "db_path": str(runner.store.db_path),
+        "max_depth": config.max_depth,
+        "default_timeout_seconds": config.default_timeout_seconds,
+        "harnesses_on_path": harness_bins,
+        "backends": [b.to_public_dict() for b in config.list_backends(include_disabled=True)],
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="agent-bridge",
+        description="Symmetric local MCP server for orchestrating coding agent CLIs.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate backends.toml, inspect detected harness CLIs, and exit.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional path to backends.toml (overrides AGENT_BRIDGE_CONFIG).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.check:
+        try:
+            sys.exit(_run_check(args.config))
+        except Exception as exc:
+            print(f"agent-bridge check failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    if args.config:
+        _runner.config_path = Path(args.config)
+
     mcp.run(transport="stdio")
 
 

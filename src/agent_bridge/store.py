@@ -2,14 +2,39 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+_UPDATABLE_COLUMNS = frozenset(
+    {
+        "backend",
+        "harness",
+        "tier",
+        "model",
+        "prompt",
+        "cwd",
+        "repo_root",
+        "worktree_path",
+        "branch",
+        "session_id",
+        "status",
+        "exit_code",
+        "summary",
+        "error",
+        "stdout_log",
+        "stderr_log",
+        "turns",
+        "updated_at",
+    }
+)
+
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def default_data_dir() -> Path:
@@ -65,14 +90,19 @@ class JobStore:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -107,7 +137,7 @@ class JobStore:
         now = utc_now_iso()
         job.created_at = job.created_at or now
         job.updated_at = job.updated_at or now
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT INTO jobs (
@@ -133,12 +163,16 @@ class JobStore:
                 raise KeyError(f"Job '{job_id}' not found")
             return job
 
+        invalid = set(fields) - _UPDATABLE_COLUMNS
+        if invalid:
+            raise ValueError(f"Unsupported job column(s): {sorted(invalid)}")
+
         fields["updated_at"] = utc_now_iso()
         assignments = ", ".join(f"{col} = :{col}" for col in fields)
         params = dict(fields)
         params["job_id"] = job_id
 
-        with self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute(
                 f"UPDATE jobs SET {assignments} WHERE job_id = :job_id",
                 params,
@@ -146,11 +180,12 @@ class JobStore:
             if cur.rowcount == 0:
                 raise KeyError(f"Job '{job_id}' not found")
         job = self.get_job(job_id)
-        assert job is not None
+        if job is None:
+            raise KeyError(f"Job '{job_id}' not found after update")
         return job
 
     def get_job(self, job_id: str) -> JobRecord | None:
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute(
                 "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
             ).fetchone()
@@ -162,7 +197,7 @@ class JobStore:
         self, *, status: str | None = None, limit: int = 20
     ) -> list[JobRecord]:
         limit = max(1, min(int(limit), 200))
-        with self._connect() as conn:
+        with self._session() as conn:
             if status:
                 rows = conn.execute(
                     "SELECT * FROM jobs WHERE status = ? ORDER BY updated_at DESC LIMIT ?",

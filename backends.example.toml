@@ -1,0 +1,98 @@
+# Example Agent Bridge backend configuration.
+# Copy to `backends.toml` (in this repo, your working directory, or
+# `~/.config/agent-bridge/backends.toml`) or point `AGENT_BRIDGE_CONFIG` to it.
+#
+# Tiers:
+#   fast     - Quick edits, boilerplate, simple searches, test fixes
+#   standard - Normal feature implementation, refactors, debugging
+#   heavy    - Deep architecture, hard bugs, multi-file audits (use sparingly)
+#
+# Billing:
+#   subscription  - Included in flat-rate plan (preferred first)
+#   pay_per_token - Direct API spend; requires explicit opt-in (`allow_paid = true`)
+
+[settings]
+# Maximum delegation depth. 1 prevents spawned workers from spawning more workers;
+# 2 allows specialist sub-orchestrators to delegate focused leaf tasks.
+max_depth = 1
+default_timeout_seconds = 600
+
+# --- Codex CLI ---
+[backends.codex-fast]
+harness = "codex"
+tier = "fast"
+billing = "subscription"
+enabled = true
+model = ""
+sandbox = "workspace-write"
+extra_args = ["-c", "model_reasoning_effort=\"low\""]
+best_for = "Quick targeted edits, small scripts, and fast code review passes."
+
+[backends.codex-default]
+harness = "codex"
+tier = "standard"
+billing = "subscription"
+enabled = true
+model = ""
+sandbox = "workspace-write"
+best_for = "General coding, refactoring, and test-driven implementation via Codex CLI."
+
+[backends.codex-heavy]
+harness = "codex"
+tier = "heavy"
+billing = "subscription"
+enabled = true
+model = ""
+sandbox = "workspace-write"
+extra_args = ["-c", "model_reasoning_effort=\"high\""]
+best_for = "Hard debugging, complex algorithms, and deep multi-file refactors."
+
+# --- Antigravity CLI (`agy`) ---
+[backends.agy-fast]
+harness = "agy"
+tier = "fast"
+billing = "subscription"
+enabled = true
+model = ""
+mode = "auto"
+effort = "low"
+best_for = "Fast lookups, small edits, documentation, and quick checks."
+
+[backends.agy-standard]
+harness = "agy"
+tier = "standard"
+billing = "subscription"
+enabled = true
+model = ""
+mode = "auto"
+best_for = "Balanced feature work, code review, and cross-file implementation."
+
+[backends.agy-heavy]
+harness = "agy"
+tier = "heavy"
+billing = "subscription"
+enabled = true
+model = ""
+mode = "auto"
+effort = "high"
+best_for = "Complex architecture, thorough audits, and difficult debugging."
+
+# --- OpenCode (pay-per-token guardrail example) ---
+[backends.opencode-api]
+harness = "opencode"
+tier = "standard"
+billing = "pay_per_token"
+require_explicit = true
+enabled = false
+model = "anthropic/claude-sonnet-4"
+auto_approve = true
+best_for = "Pay-per-token fallback via OpenCode. Only used when allow_paid=true."
+
+# --- Generic `shell` harness (plug in Claude Code, Aider, or any CLI) ---
+[backends.claude-code]
+harness = "shell"
+tier = "standard"
+billing = "subscription"
+enabled = false
+command = ["claude", "-p", "{prompt}", "--output-format", "json"]
+best_for = "Example custom shell backend wrapping Claude Code CLI."

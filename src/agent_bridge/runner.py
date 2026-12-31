@@ -13,8 +13,16 @@ from agent_bridge.health import HealthRegistry, classify_failure
 from agent_bridge.store import JobRecord, JobStore
 from agent_bridge.worktree import create_worktree, find_repo_root
 
-
 TERMINAL_STATUSES = {"completed", "failed", "timed_out"}
+_MAX_CACHED_EVENTS = 256
+
+
+def _coerce_text(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
 
 
 class RecursionLimitError(RuntimeError):
@@ -75,6 +83,9 @@ class JobRunner:
     ) -> JobRecord:
         config = self.get_config()
         self._check_depth(config)
+
+        if not prompt or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
 
         profile = config.get_backend(backend)
         if not profile.enabled:
@@ -155,7 +166,8 @@ class JobRunner:
         if wait:
             self.wait_for_jobs([job_id], timeout_seconds=effective_timeout + 5)
             updated = self.store.get_job(job_id)
-            assert updated is not None
+            if updated is None:
+                raise RuntimeError(f"Job '{job_id}' disappeared while waiting")
             return updated
 
         return job
@@ -167,9 +179,13 @@ class JobRunner:
         prompt: str,
         wait: bool = False,
         timeout_seconds: int | None = None,
+        ignore_cooldown: bool = False,
     ) -> JobRecord:
         config = self.get_config()
         self._check_depth(config)
+
+        if not prompt or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
 
         job = self.store.get_job(job_id)
         if job is None:
@@ -185,6 +201,13 @@ class JobRunner:
         profile = config.get_backend(job.backend)
         if not profile.enabled:
             raise RuntimeError(f"Backend '{job.backend}' is currently disabled.")
+        if not ignore_cooldown and self.health.is_open(job.backend):
+            st = self.health.get(job.backend).to_public_dict()
+            raise BackendCooldownError(
+                f"Backend '{job.backend}' is cooling down for {st['cooldown_remaining_seconds']}s "
+                f"(until {st['open_until']}) due to: {st['last_error']}. "
+                "Call reset_backend_health() or pass ignore_cooldown=True to probe now."
+            )
 
         exec_cwd = Path(job.cwd)
         if not exec_cwd.is_dir():
@@ -213,7 +236,8 @@ class JobRunner:
         if wait:
             self.wait_for_jobs([job_id], timeout_seconds=effective_timeout + 5)
         updated = self.store.get_job(job_id)
-        assert updated is not None
+        if updated is None:
+            raise RuntimeError(f"Job '{job_id}' disappeared after resume")
         return updated
 
     def _launch_thread(
@@ -284,7 +308,8 @@ class JobRunner:
             )
 
             job = self.store.get_job(job_id)
-            assert job is not None
+            if job is None:
+                raise RuntimeError(f"Job '{job_id}' missing from store")
             Path(job.stdout_log).write_text(proc.stdout, encoding="utf-8")
             Path(job.stderr_log).write_text(proc.stderr, encoding="utf-8")
 
@@ -321,8 +346,8 @@ class JobRunner:
                 error=error_msg,
             )
         except subprocess.TimeoutExpired as exc:
-            stdout_text = exc.stdout if isinstance(exc.stdout, str) else ""
-            stderr_text = exc.stderr if isinstance(exc.stderr, str) else ""
+            stdout_text = _coerce_text(exc.stdout)
+            stderr_text = _coerce_text(exc.stderr)
             job = self.store.get_job(job_id)
             if job is not None:
                 Path(job.stdout_log).write_text(stdout_text, encoding="utf-8")
@@ -339,7 +364,17 @@ class JobRunner:
                 error=f"{type(exc).__name__}: {exc}",
             )
         finally:
+            last_msg_file.unlink(missing_ok=True)
             done_event.set()
+            with self._lock:
+                if len(self._events) > _MAX_CACHED_EVENTS:
+                    finished = [
+                        jid
+                        for jid, ev in self._events.items()
+                        if ev.is_set() and jid != job_id
+                    ]
+                    for jid in finished[: len(self._events) - _MAX_CACHED_EVENTS]:
+                        self._events.pop(jid, None)
 
     def wait_for_jobs(
         self, job_ids: list[str], timeout_seconds: int = 300

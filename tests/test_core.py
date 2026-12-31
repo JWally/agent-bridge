@@ -312,3 +312,140 @@ def test_codex_usage_parsing(tmp_path: Path) -> None:
     assert usage["windows"][0]["window"] == "weekly"
     assert usage["windows"][0]["remaining_pct"] == 65.0
 
+
+def test_store_rejects_unknown_update_columns(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "state.db")
+    cfg_path = _write_test_config(tmp_path)
+    runner = JobRunner(store=store, config_path=cfg_path)
+    job = runner.spawn(backend="mock-fast", prompt="ok", cwd=str(tmp_path), wait=True)
+
+    with pytest.raises(ValueError, match="Unsupported job column"):
+        store.update_job(job.job_id, nonexistent_col="boom")
+
+
+def test_timeout_preserves_partial_output(tmp_path: Path) -> None:
+    cfg = tmp_path / "backends.toml"
+    py = sys.executable
+    script = (
+        "import sys, time; "
+        "sys.stdout.write('partial stdout before hang\\n'); sys.stdout.flush(); "
+        "sys.stderr.write('partial stderr before hang\\n'); sys.stderr.flush(); "
+        "time.sleep(10)"
+    )
+    cfg.write_text(
+        f"""
+[settings]
+max_depth = 1
+default_timeout_seconds = 5
+
+[backends.mock-slow]
+harness = "shell"
+tier = "fast"
+enabled = true
+command = ["{py}", "-c", {json.dumps(script)}]
+""",
+        encoding="utf-8",
+    )
+    store = JobStore(tmp_path / "state.db")
+    runner = JobRunner(store=store, config_path=cfg)
+    job = runner.spawn(
+        backend="mock-slow",
+        prompt="hang",
+        cwd=str(tmp_path),
+        wait=True,
+        timeout_seconds=1,
+    )
+    assert job.status == "timed_out"
+    assert "partial stdout before hang" in Path(job.stdout_log).read_text(encoding="utf-8")
+    assert "partial stderr before hang" in Path(job.stderr_log).read_text(encoding="utf-8")
+
+
+def test_resume_honors_cooldown_and_empty_prompt_rejected(tmp_path: Path) -> None:
+    cfg_path = _write_test_config(tmp_path)
+    store = JobStore(tmp_path / "state.db")
+    runner = JobRunner(store=store, config_path=cfg_path)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        runner.spawn(backend="mock-fast", prompt="   ", cwd=str(tmp_path))
+
+    job = runner.spawn(backend="mock-fast", prompt="first", cwd=str(tmp_path), wait=True)
+    runner.health.record_failure("mock-fast", "quota exhausted", hard=True)
+
+    with pytest.raises(BackendCooldownError):
+        runner.resume(job_id=job.job_id, prompt="second", wait=True)
+
+    resumed = runner.resume(
+        job_id=job.job_id, prompt="second", wait=True, ignore_cooldown=True
+    )
+    assert resumed.status == "completed"
+    assert not runner.health.is_open("mock-fast")
+
+
+def test_toggle_backend_with_inline_comments_and_missing_config(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "backends.toml"
+    cfg_path.write_text(
+        """
+[settings]
+max_depth = 1
+
+[backends.alpha] # inline header comment
+harness = "shell"
+enabled = true # inline value comment
+command = ["echo"]
+""",
+        encoding="utf-8",
+    )
+    set_backend_enabled_in_file(cfg_path, "alpha", False)
+    loaded = load_config(cfg_path)
+    assert loaded.get_backend("alpha").enabled is False
+    assert "# inline value comment" in cfg_path.read_text(encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="backends.example.toml"):
+        load_config(tmp_path / "does-not-exist.toml")
+
+
+def test_worktree_keeps_parent_repo_git_status_clean(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    wt = create_worktree(repo, "job-clean")
+    status = subprocess.run(
+        ["git", "status", "--short"], cwd=repo, check=True, capture_output=True, text=True
+    )
+    assert status.stdout.strip() == ""
+    remove_worktree(wt.repo_root, wt.worktree_path, wt.branch, delete_branch=True)
+
+
+def test_cli_version_and_check(tmp_path: Path) -> None:
+    cfg_path = _write_test_config(tmp_path)
+    ver = subprocess.run(
+        [sys.executable, "-m", "agent_bridge.server", "--version"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "agent-bridge" in ver.stdout
+
+    chk = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agent_bridge.server",
+            "--check",
+            "--config",
+            str(cfg_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    data = json.loads(chk.stdout)
+    assert data["config_path"] == str(cfg_path)
+    assert any(b["name"] == "mock-fast" for b in data["backends"])
+

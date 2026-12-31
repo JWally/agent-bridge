@@ -5,16 +5,36 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-bridge"
 version = "0.1.0"
-description = "Symmetric local MCP bridge for orchestrating Antigravity, Codex, and OpenCode"
+description = "Symmetric local MCP bridge for orchestrating Antigravity, Codex CLI, OpenCode, and custom CLI coding agents"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
+authors = [
+    { name = "Justin Wolcott" },
+]
+keywords = ["mcp", "mcp-server", "ai-agents", "codex", "opencode", "antigravity", "orchestration"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
 dependencies = [
     "mcp>=1.2.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/JWally/agent-bridge"
+Repository = "https://github.com/JWally/agent-bridge"
+Issues = "https://github.com/JWally/agent-bridge/issues"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "ruff>=0.6.0",
 ]
 
 [project.scripts]
@@ -25,3 +45,11 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

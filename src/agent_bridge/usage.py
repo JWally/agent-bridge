@@ -4,14 +4,16 @@ import glob
 import json
 import os
 import subprocess
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from agent_bridge.config import BridgeConfig
 
 _AGY_CACHE_TTL_SECONDS = 30.0
+_agy_cache_lock = threading.Lock()
 _agy_cache: tuple[float, dict[str, Any]] | None = None
 
 
@@ -19,7 +21,7 @@ def _epoch_to_iso(ts: int | float | None) -> str:
     if not ts:
         return ""
     try:
-        return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat(
+        return datetime.fromtimestamp(float(ts), tz=UTC).isoformat(
             timespec="seconds"
         )
     except (ValueError, OSError, OverflowError):
@@ -41,10 +43,11 @@ def _format_window_minutes(minutes: int | float | None) -> str:
 def get_agy_usage(*, use_cache: bool = True, timeout_seconds: int = 10) -> dict[str, Any]:
     global _agy_cache
     now = time.monotonic()
-    if use_cache and _agy_cache is not None:
-        cached_at, cached_data = _agy_cache
-        if now - cached_at < _AGY_CACHE_TTL_SECONDS:
-            return cached_data
+    with _agy_cache_lock:
+        if use_cache and _agy_cache is not None:
+            cached_at, cached_data = _agy_cache
+            if now - cached_at < _AGY_CACHE_TTL_SECONDS:
+                return cached_data
 
     try:
         proc = subprocess.run(
@@ -98,10 +101,11 @@ def get_agy_usage(*, use_cache: bool = True, timeout_seconds: int = 10) -> dict[
     result = {
         "available": True,
         "source": "agy usage --json",
-        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "captured_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "groups": groups,
     }
-    _agy_cache = (now, result)
+    with _agy_cache_lock:
+        _agy_cache = (time.monotonic(), result)
     return result
 
 
@@ -139,6 +143,13 @@ def parse_codex_rate_limits(
     }
 
 
+def _safe_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def get_codex_usage(codex_home: str | Path | None = None, max_files: int = 20) -> dict[str, Any]:
     base = (
         Path(codex_home).expanduser()
@@ -146,7 +157,7 @@ def get_codex_usage(codex_home: str | Path | None = None, max_files: int = 20) -
         else Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
     )
     sessions_glob = str(base / "sessions" / "*" / "*" / "*" / "*.jsonl")
-    files = sorted(glob.glob(sessions_glob), key=os.path.getmtime, reverse=True)
+    files = sorted(glob.glob(sessions_glob), key=_safe_mtime, reverse=True)
     if not files:
         return {
             "available": False,
@@ -155,7 +166,7 @@ def get_codex_usage(codex_home: str | Path | None = None, max_files: int = 20) -
 
     for filepath in files[:max_files]:
         try:
-            with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
+            with open(filepath, encoding="utf-8", errors="replace") as fh:
                 lines = fh.readlines()
         except OSError:
             continue

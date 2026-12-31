@@ -36,6 +36,9 @@ def create_worktree(cwd: Path, job_id: str) -> WorktreeInfo:
 
     worktrees_base = repo_root / ".agent-bridge-worktrees"
     worktrees_base.mkdir(parents=True, exist_ok=True)
+    ignore_file = worktrees_base / ".gitignore"
+    if not ignore_file.exists():
+        ignore_file.write_text("*\n", encoding="utf-8")
     worktree_path = worktrees_base / job_id
     branch = f"agent-bridge/{job_id}"
 
