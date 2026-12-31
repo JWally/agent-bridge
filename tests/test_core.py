@@ -449,3 +449,46 @@ def test_cli_version_and_check(tmp_path: Path) -> None:
     assert data["config_path"] == str(cfg_path)
     assert any(b["name"] == "mock-fast" for b in data["backends"])
 
+
+
+def test_worker_does_not_inherit_bridge_stdin(tmp_path: Path) -> None:
+    """The bridge's stdin is the MCP JSON-RPC channel; a worker must never read it."""
+    cfg = tmp_path / "backends.toml"
+    py = sys.executable
+    worker = "import sys; print('worker-read:' + repr(sys.stdin.read()))"
+    cfg.write_text(
+        f"""
+[settings]
+max_depth = 1
+default_timeout_seconds = 10
+
+[backends.mock-stdin]
+harness = "shell"
+tier = "fast"
+enabled = true
+command = ["{py}", "-c", {json.dumps(worker)}]
+""",
+        encoding="utf-8",
+    )
+    # Run the runner in its own process so its stdin can stand in for the MCP pipe.
+    driver = (
+        "import json, sys\n"
+        "from agent_bridge.runner import JobRunner\n"
+        "from agent_bridge.store import JobStore\n"
+        "db, cfg, cwd = sys.argv[1:4]\n"
+        "runner = JobRunner(store=JobStore(db), config_path=cfg)\n"
+        "job = runner.spawn(backend='mock-stdin', prompt='go', cwd=cwd, wait=True, timeout_seconds=10)\n"
+        "print(json.dumps({'status': job.status, 'summary': job.summary}))\n"
+    )
+    proc = subprocess.run(
+        [py, "-c", driver, str(tmp_path / "state.db"), str(cfg), str(tmp_path)],
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/call"}\n',
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["status"] == "completed"
+    assert "jsonrpc" not in result["summary"]
+    assert result["summary"] == "worker-read:''"

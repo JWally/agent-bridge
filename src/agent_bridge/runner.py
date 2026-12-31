@@ -301,6 +301,8 @@ class JobRunner:
                 spec.argv,
                 cwd=str(spec.cwd),
                 env=env,
+                # The bridge's own stdin is the MCP JSON-RPC pipe: never hand it to a worker.
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_seconds,
